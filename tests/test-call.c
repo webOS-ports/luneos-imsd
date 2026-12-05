@@ -21,6 +21,11 @@ static struct _ImsMedia fake_media;
 static ImsRegSipFunc sip_cb;
 static gpointer sip_data;
 static GPtrArray *sent;           /* requests and responses, in order */
+/* ids in the last list changed() reported; a Disconnected for a call no
+ * longer in it reaches oFono after the call vanished from CallsChanged,
+ * and oFono has already taken that as a dropped call */
+static GArray *listed;
+static guint disc_unlisted;
 static GString *events;           /* "state:<s> " and "media-start " in order */
 static guint media_starts;
 static guint media_stops;
@@ -101,15 +106,25 @@ static void changed(ImsCalls *calls, gpointer data)
     gboolean incoming;
 
     (void)data;
+    g_array_set_size(listed, 0);
     g_variant_iter_init(&it, list);
-    while (g_variant_iter_next(&it, "(u&sb&s&sb)", &id, &state, &incoming, &number, &name, NULL))
+    while (g_variant_iter_next(&it, "(u&sb&s&sb)", &id, &state, &incoming, &number, &name, NULL)) {
         g_string_append_printf(events, "state:%s ", state);
+        g_array_append_val(listed, id);
+    }
     g_variant_unref(g_variant_ref_sink(list));
 }
 
 static void disconnected(ImsCalls *calls, guint id, ImsCallEnd why, gpointer data)
 {
+    gboolean was_listed = FALSE;
+
     (void)calls; (void)data;
+    for (guint i = 0; i < listed->len; i++)
+        if (g_array_index(listed, guint, i) == id)
+            was_listed = TRUE;
+    if (!was_listed)
+        disc_unlisted++;
     g_string_append_printf(events, "disc:%u:%s ", id, why == IMS_CALL_END_LOCAL ? "local" :
                            why == IMS_CALL_END_REMOTE ? "remote" : "error");
 }
@@ -118,6 +133,8 @@ static ImsCalls *setup(void)
 {
     sent = g_ptr_array_new_with_free_func(g_free);
     events = g_string_new(NULL);
+    listed = g_array_new(FALSE, FALSE, sizeof(guint));
+    disc_unlisted = 0;
     media_starts = 0;
     media_stops = 0;
     return ims_calls_new(&fake_reg, changed, disconnected, NULL, NULL);
@@ -126,6 +143,8 @@ static ImsCalls *setup(void)
 static void teardown(ImsCalls *calls)
 {
     ims_calls_free(calls);
+    g_assert_cmpuint(disc_unlisted, ==, 0);
+    g_array_free(listed, TRUE);
     g_ptr_array_free(sent, TRUE);
     g_string_free(events, TRUE);
 }
@@ -685,6 +704,40 @@ static void test_hold_fails_when_call_ends(void)
          "To: <sip:me@ims.example.org>;tag=x\r\nCall-ID: in1@far\r\nCSeq: 3 BYE\r\n"
          "Content-Length: 0\r\n\r\n");
     g_assert_cmpint(done_ok, ==, 0);
+    teardown(calls);
+}
+
+/* The far end hangs up: the reason goes out while the call is still in the
+ * list, then the list without it. In the other order ofono-binder-plugin
+ * saw the call vanish, asked the modem why (GENERIC_FAILURE for an IMS
+ * call) and showed "call dropped", and dropped the reason that followed. */
+static void test_remote_hangup_reason_first(void)
+{
+    ImsCalls *calls = setup();
+    const char *disc;
+
+    incoming_answered(calls);
+    feed("BYE sip:me@10.0.0.2:5060 SIP/2.0\r\n"
+         "Via: SIP/2.0/TCP 10.0.0.1:5060;branch=z9hG4bKbye\r\n"
+         "From: <sip:+31611111111@ims.example.org>;tag=far\r\n"
+         "To: <sip:me@ims.example.org>;tag=x\r\nCall-ID: in1@far\r\nCSeq: 3 BYE\r\n"
+         "Content-Length: 0\r\n\r\n");
+    disc = strstr(events->str, "disc:1:remote ");
+    g_assert_nonnull(disc);
+    g_assert_cmpuint(disc_unlisted, ==, 0);
+    g_assert_cmpuint(listed->len, ==, 0);      /* and the list after it */
+    teardown(calls);
+}
+
+static void test_local_hangup_reason_first(void)
+{
+    ImsCalls *calls = setup();
+
+    incoming_answered(calls);
+    g_assert_true(ims_calls_hangup(calls, 1, IMS_CALL_HANGUP_TERMINATE, NULL));
+    g_assert_nonnull(strstr(events->str, "disc:1:local "));
+    g_assert_cmpuint(disc_unlisted, ==, 0);
+    g_assert_cmpuint(listed->len, ==, 0);
     teardown(calls);
 }
 
@@ -1266,6 +1319,7 @@ static void test_conference_freed_mid_merge(void)
     ims_calls_free(calls);
     for (guint i = before; i < sent->len; i++)
         g_assert_null(strstr(g_ptr_array_index(sent, i), "a=sendrecv\r\n"));
+    g_array_free(listed, TRUE);
     g_ptr_array_free(sent, TRUE);
     g_string_free(events, TRUE);
 }
@@ -1568,6 +1622,8 @@ int main(int argc, char **argv)
     g_test_add_func("/call/far-reinvite-while-held", test_far_reinvite_while_held);
     g_test_add_func("/call/reinvite-2xx-retransmission", test_reinvite_2xx_retransmission);
     g_test_add_func("/call/hold-fails-when-call-ends", test_hold_fails_when_call_ends);
+    g_test_add_func("/call/remote-hangup-reason-first", test_remote_hangup_reason_first);
+    g_test_add_func("/call/local-hangup-reason-first", test_local_hangup_reason_first);
     g_test_add_func("/call/waiting", test_call_waiting);
     g_test_add_func("/call/hold-and-answer", test_hold_and_answer);
     g_test_add_func("/call/swap-active-and-held", test_swap_active_and_held);

@@ -107,6 +107,15 @@ static void test_dhcp6_reply(void)
     r->data[0] = 7;
     g_assert_null(ims_dhcp6_parse_reply(r->data, 3, 0x123456, NULL));
     g_assert_null(ims_dhcp6_parse_reply(NULL, 0, 0x123456, NULL));
+    /* a Reply to the transaction whatever it carries; nothing else */
+    g_assert_true(ims_dhcp6_is_reply(r->data, r->len, 0x123456));
+    g_assert_true(ims_dhcp6_is_reply(r->data, 4, 0x123456));
+    g_assert_false(ims_dhcp6_is_reply(r->data, r->len, 0x123457));
+    g_assert_false(ims_dhcp6_is_reply(r->data, 3, 0x123456));
+    g_assert_false(ims_dhcp6_is_reply(NULL, 0, 0x123456));
+    r->data[0] = 2;
+    g_assert_false(ims_dhcp6_is_reply(r->data, r->len, 0x123456));
+    r->data[0] = 7;
     /* the P-CSCF option cut off by the end of the packet */
     {
         /* header, server id, client id, option 22's header */
@@ -267,6 +276,7 @@ typedef struct {
     guint requests;
     guint answer_after;                 /* answer the nth request, 0: never */
     gboolean wrong_xid_first;           /* answer for someone else first */
+    gboolean no_pcscf;                  /* answer with DNS servers only */
     guint16 last_elapsed;
     guint8 last_type;
     gboolean saw_oro_22;
@@ -321,7 +331,7 @@ static gboolean server_in(int fd, GIOCondition cond, gpointer data)
             sendto(fd, r->data, r->len, 0, (struct sockaddr *)&from, fl);
             g_byte_array_unref(r);
         }
-        r = reply(7, xid, pcscf);
+        r = reply(7, xid, s->no_pcscf ? NULL : pcscf);
         sendto(fd, r->data, r->len, 0, (struct sockaddr *)&from, fl);
         g_byte_array_unref(r);
     }
@@ -397,6 +407,32 @@ static void test_dhcp6_retransmit(void)
     g_assert_cmpuint(s.last_elapsed, >=, 4);
     g_assert_cmpstr(r.addrs[0], ==, "2001:db8::66");
     g_strfreev(r.addrs);
+    g_source_remove(w);
+    close(s.fd);
+}
+
+/* a Reply with no P-CSCF (Odido's to a Nexus 5): done with NULL at once,
+ * not after a minute of asking again; someone else's still passed over */
+static void test_dhcp6_no_pcscf(void)
+{
+    FakeServer s = { .answer_after = 1, .wrong_xid_first = TRUE, .no_pcscf = TRUE };
+    QueryResult r = { 0 };
+    gboolean later = FALSE;
+    GError *e = NULL;
+    ImsDhcp6 *q;
+    guint w;
+
+    server_open(&s);
+    w = g_unix_fd_add(s.fd, G_IO_IN, server_in, &s);
+    q = ims_dhcp6_query_to(NULL, "::1", s.port, 0, query_done, &r, &e);
+    g_assert_no_error(e);
+    run_until(&r.done, 2000);
+    g_assert_true(r.done);
+    g_assert_null(r.addrs);
+    g_assert_cmpuint(s.requests, ==, 1);
+    run_until(&later, 200);
+    g_assert_cmpuint(s.requests, ==, 1);
+    ims_dhcp6_free(q);
     g_source_remove(w);
     close(s.fd);
 }
@@ -857,6 +893,7 @@ int main(int argc, char **argv)
     g_test_add_func("/dhcp6/query", test_dhcp6_query);
     g_test_add_func("/dhcp6/retransmit", test_dhcp6_retransmit);
     g_test_add_func("/dhcp6/no-answer", test_dhcp6_no_answer);
+    g_test_add_func("/dhcp6/no-pcscf", test_dhcp6_no_pcscf);
     g_test_add_func("/dhcp6/cancel", test_dhcp6_cancel);
     g_test_add_func("/dhcp6/errors", test_dhcp6_errors);
     g_test_add_func("/xfrm/families", test_xfrm);

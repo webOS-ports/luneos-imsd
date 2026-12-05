@@ -515,9 +515,12 @@ static void end_call(Call *c, ImsCallEnd why)
         changed(calls);
         return;
     }
-    changed(calls);
+    /* why it ended before the list without it: ofono-binder-plugin takes a
+     * call that leaves the list unexplained as dropped (it asks the modem,
+     * which knows nothing of an IMS call) and then ignores the reason */
     if (calls->disconnected)
         calls->disconnected(calls, id, why, calls->user_data);
+    changed(calls);
 }
 
 /* everything the media pipeline is built from */

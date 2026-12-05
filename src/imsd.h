@@ -122,9 +122,11 @@ gsize ims_dhcp6_info_request(guint8 *buf, gsize size, guint32 xid, const guint8 
  * gets option 21's names (to g_strfreev, or NULL; always NULL with no
  * address). */
 char **ims_dhcp6_parse_reply(const guint8 *msg, gsize len, guint32 xid, char ***domains);
+/* whether msg is a Reply to xid, P-CSCF or not */
+gboolean ims_dhcp6_is_reply(const guint8 *msg, gsize len, guint32 xid);
 typedef struct _ImsDhcp6 ImsDhcp6;
-/* addrs (the callback's, to g_strfreev) NULL: no answer in about a
- * minute. The callback may free q. */
+/* addrs (the callback's, to g_strfreev) NULL: a Reply with no usable
+ * P-CSCF, or no answer in about a minute. The callback may free q. */
 typedef void (*ImsDhcp6Func)(ImsDhcp6 *q, char **addrs, gpointer user_data);
 /* NULL (with error) if no socket could be had; done runs once, unless
  * the query is freed first */

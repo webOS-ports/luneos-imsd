@@ -16,8 +16,8 @@
  * The P-CSCF comes from the context's settings when oFono publishes one
  * there (ProxyCSCF). Else, on an IPv6 PDN, from DHCPv6 (dhcp6.c), asked
  * once per activation; configured IPv6 ones are used only when that has
- * no answer, and asked again a few minutes later. An IPv4 PDN takes the
- * configured ones.
+ * no answer or one without a P-CSCF, and asked again a few minutes later.
+ * An IPv4 PDN takes the configured ones.
  *
  * Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
  * SPDX-License-Identifier: Apache-2.0

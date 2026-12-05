@@ -143,6 +143,12 @@ static gboolean usable(const struct in6_addr *a)
            !IN6_IS_ADDR_MULTICAST(a) && !IN6_IS_ADDR_LINKLOCAL(a) && !IN6_IS_ADDR_V4MAPPED(a);
 }
 
+gboolean ims_dhcp6_is_reply(const guint8 *msg, gsize len, guint32 xid)
+{
+    return msg && len >= 4 && msg[0] == MSG_REPLY &&
+           ((guint32)msg[1] << 16 | (guint32)msg[2] << 8 | msg[3]) == (xid & 0xffffff);
+}
+
 char **ims_dhcp6_parse_reply(const guint8 *msg, gsize len, guint32 xid, char ***domains)
 {
     GPtrArray *addrs;
@@ -150,8 +156,7 @@ char **ims_dhcp6_parse_reply(const guint8 *msg, gsize len, guint32 xid, char ***
 
     if (domains)
         *domains = NULL;
-    if (!msg || len < 4 || msg[0] != MSG_REPLY ||
-        ((guint32)msg[1] << 16 | (guint32)msg[2] << 8 | msg[3]) != (xid & 0xffffff))
+    if (!ims_dhcp6_is_reply(msg, len, xid))
         return NULL;
     addrs = g_ptr_array_new_with_free_func(g_free);
     while (at + 4 <= len) {
@@ -266,8 +271,12 @@ static gboolean on_read(int fd, GIOCondition cond, gpointer data)
     if (n < 0)
         return G_SOURCE_CONTINUE;       /* EAGAIN and the like: wait on */
     addrs = ims_dhcp6_parse_reply(buf, (gsize)n, q->xid, NULL);
-    if (!addrs)
-        return G_SOURCE_CONTINUE;       /* someone else's, or no P-CSCF in it */
+    /* A Reply to this transaction is the server's answer even with no
+     * P-CSCF in it (Odido's on a Nexus 5: DNS servers only), and asking
+     * again would only get the same: done, so that the configured P-CSCFs
+     * are used now rather than after a minute of retransmissions. */
+    if (!addrs && !ims_dhcp6_is_reply(buf, (gsize)n, q->xid))
+        return G_SOURCE_CONTINUE;       /* someone else's */
     /* the watch is removed by returning so: finish() must not remove it */
     q->watch = 0;
     finish(q, addrs);
