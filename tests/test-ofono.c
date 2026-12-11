@@ -22,6 +22,14 @@ typedef struct {
     const char *mnc;               /* NULL: not read yet */
 } FakeModem;
 
+/* /ril_0's card: an ISIM, and what oFono has read of it so far */
+typedef struct {
+    gboolean present;
+    const char *impi, *domain, *impu;
+} FakeIsim;
+
+static FakeIsim isim_card;         /* under lock */
+
 #define MAX_MODEMS 2
 
 static GMutex lock;                /* the modems: the fake runs in its own thread */
@@ -53,9 +61,15 @@ static const char fake_xml[] =
     "  <method name='UmtsAuthenticate'><arg type='ay' direction='in'/>"
     "   <arg type='ay' direction='in'/><arg type='a{say}' direction='out'/></method>"
     " </interface>"
+    " <interface name='org.ofono.ISimApplication'>"
+    "  <method name='ImsAuthenticate'><arg type='ay' direction='in'/>"
+    "   <arg type='ay' direction='in'/><arg type='a{say}' direction='out'/></method>"
+    " </interface>"
     "</node>";
 
 static const char *aka_error;      /* UmtsAuthenticate's error, NULL: answered */
+static const char *isim_error;     /* ImsAuthenticate's error, NULL: answered */
+static guint usim_akas, isim_akas; /* the calls each got */
 
 static const FakeModem *modem_at(const char *path)
 {
@@ -94,6 +108,19 @@ static GVariant *sim_props(const FakeModem *m)
         g_variant_builder_add(&p, "{sv}", "MobileCountryCode", g_variant_new_string(m->mcc));
     if (m->mnc)
         g_variant_builder_add(&p, "{sv}", "MobileNetworkCode", g_variant_new_string(m->mnc));
+    if (isim_card.present && !g_strcmp0(m->path, "/ril_0")) {
+        const FakeIsim *c = &isim_card;
+
+        if (c->impi)
+            g_variant_builder_add(&p, "{sv}", "ImsPrivateIdentity", g_variant_new_string(c->impi));
+        if (c->domain)
+            g_variant_builder_add(&p, "{sv}", "ImsHomeDomain", g_variant_new_string(c->domain));
+    }
+    if (isim_card.present && !g_strcmp0(m->path, "/ril_0") && isim_card.impu) {
+        const char *impus[] = { isim_card.impu, NULL };
+
+        g_variant_builder_add(&p, "{sv}", "ImsPublicIdentities", g_variant_new_strv(impus, -1));
+    }
     return g_variant_new("(a{sv})", &p);
 }
 
@@ -106,15 +133,22 @@ static GVariant *modem_props(void)
     return g_variant_new("(a{sv})", &p);
 }
 
-static GVariant *applications(const char *path)
+static GVariant *applications(const FakeModem *m)
 {
     GVariantBuilder b, p;
-    g_autofree char *app = g_strdup_printf("%s/usim", path);
+    g_autofree char *app = g_strdup_printf("%s/usim", m->path);
 
     g_variant_builder_init(&b, G_VARIANT_TYPE("a{oa{sv}}"));
     g_variant_builder_init(&p, G_VARIANT_TYPE("a{sv}"));
     g_variant_builder_add(&p, "{sv}", "Type", g_variant_new_string("Umts"));
     g_variant_builder_add(&b, "{o@a{sv}}", app, g_variant_builder_end(&p));
+    if (isim_card.present && !g_strcmp0(m->path, "/ril_0")) {
+        g_autofree char *isim = g_strdup_printf("%s/isim", m->path);
+
+        g_variant_builder_init(&p, G_VARIANT_TYPE("a{sv}"));
+        g_variant_builder_add(&p, "{sv}", "Type", g_variant_new_string("Ims"));
+        g_variant_builder_add(&b, "{o@a{sv}}", isim, g_variant_builder_end(&p));
+    }
     return g_variant_new("(a{oa{sv}})", &b);
 }
 
@@ -150,15 +184,23 @@ static void fake_method(GDBusConnection *c, const char *sender, const char *path
     else if (m && !g_strcmp0(iface, "org.ofono.Modem"))
         r = modem_props();
     else if (m && !g_strcmp0(iface, "org.ofono.SimAuthentication"))
-        r = applications(path);
-    else if (!g_strcmp0(iface, "org.ofono.USimApplication") && aka_error) {
-        const char *name = aka_error;
+        r = applications(m);
+    else if (!g_strcmp0(iface, "org.ofono.USimApplication") ||
+             !g_strcmp0(iface, "org.ofono.ISimApplication")) {
+        gboolean isim = !g_strcmp0(iface, "org.ofono.ISimApplication");
+        const char *name = isim ? isim_error : aka_error;
 
-        g_mutex_unlock(&lock);
-        g_dbus_method_invocation_return_dbus_error(inv, name, "the SIM said no");
-        return;
-    } else if (!g_strcmp0(iface, "org.ofono.USimApplication"))
+        if (isim)
+            isim_akas++;
+        else
+            usim_akas++;
+        if (name) {
+            g_mutex_unlock(&lock);
+            g_dbus_method_invocation_return_dbus_error(inv, name, "the SIM said no");
+            return;
+        }
         r = aka_answer();
+    }
     g_mutex_unlock(&lock);
     if (r)
         g_dbus_method_invocation_return_value(inv, r);
@@ -188,7 +230,8 @@ static gpointer fake_main(gpointer data)
         for (int j = 0; info->interfaces[j]; j++) {
             /* the Manager is on /, the USIM on its own, the rest on the modems */
             if ((i == 0) != (j == 0) ||
-                !g_strcmp0(info->interfaces[j]->name, "org.ofono.USimApplication"))
+                !g_strcmp0(info->interfaces[j]->name, "org.ofono.USimApplication") ||
+                !g_strcmp0(info->interfaces[j]->name, "org.ofono.ISimApplication"))
                 continue;
             g_dbus_connection_register_object(fake_conn, paths[i], info->interfaces[j],
                                               &fake_vtable, NULL, NULL, &error);
@@ -197,6 +240,11 @@ static gpointer fake_main(gpointer data)
     g_dbus_connection_register_object(fake_conn, "/ril_0/usim",
                                       g_dbus_node_info_lookup_interface(info,
                                           "org.ofono.USimApplication"),
+                                      &fake_vtable, NULL, NULL, &error);
+    g_assert_no_error(error);
+    g_dbus_connection_register_object(fake_conn, "/ril_0/isim",
+                                      g_dbus_node_info_lookup_interface(info,
+                                          "org.ofono.ISimApplication"),
                                       &fake_vtable, NULL, NULL, &error);
     g_assert_no_error(error);
     g_dbus_node_info_unref(info);
@@ -226,6 +274,16 @@ static void set_modems(const FakeModem *m, int n)
     g_mutex_lock(&lock);
     memcpy(modems, m, (gsize)n * sizeof(*m));
     n_modems = n;
+    g_mutex_unlock(&lock);
+}
+
+static void set_isim(gboolean present, const char *impi, const char *domain, const char *impu)
+{
+    g_mutex_lock(&lock);
+    isim_card.present = present;
+    isim_card.impi = impi;
+    isim_card.domain = domain;
+    isim_card.impu = impu;
     g_mutex_unlock(&lock);
 }
 
@@ -365,6 +423,8 @@ static void test_change_usable(void)
 {
     const char *with_auth[] = { "org.ofono.SimManager", "org.ofono.SimAuthentication", NULL };
     const char *without[] = { "org.ofono.SimManager", NULL };
+    const char *impus[] = { "sip:u@ims.example", NULL };
+    const char *none[] = { NULL };
     struct {
         const char *iface, *name;
         GVariant *value;
@@ -385,6 +445,13 @@ static void test_change_usable(void)
         { "org.ofono.SimManager", "SubscriberIdentity", g_variant_new_string(""), FALSE },
         { "org.ofono.SimManager", "SubscriberIdentity", g_variant_new_boolean(TRUE), FALSE },
         { "org.ofono.SimManager", "Powered", g_variant_new_boolean(TRUE), FALSE },
+        /* the ISIM's identities, as oFono reads them after the SIM */
+        { "org.ofono.SimManager", "ImsPrivateIdentity", g_variant_new_string("u@ims.example"), TRUE },
+        { "org.ofono.SimManager", "ImsPrivateIdentity", g_variant_new_string(""), FALSE },
+        { "org.ofono.SimManager", "ImsHomeDomain", g_variant_new_string("ims.example"), TRUE },
+        { "org.ofono.SimManager", "ImsPublicIdentities", g_variant_new_strv(impus, -1), TRUE },
+        { "org.ofono.SimManager", "ImsPublicIdentities", g_variant_new_strv(none, 0), FALSE },
+        { "org.ofono.SimManager", "ImsPublicIdentities", g_variant_new_string("sip:u@ims.example"), FALSE },
         { "org.ofono.NetworkRegistration", "Strength", g_variant_new_byte(80), FALSE },
         { "org.ofono.NetworkRegistration", "Online", g_variant_new_boolean(TRUE), FALSE },
     };
@@ -558,6 +625,104 @@ static void test_aka(void)
     g_object_unref(bus);
 }
 
+/* the ISIM: its identities used only once all three are read; until then
+ * pending (the registration waits a while, then drops the ISIM) */
+static void test_isim_identities(void)
+{
+    const FakeModem m[] = { { "/ril_0", TRUE, TRUE, TRUE, "001010123456789", "001", "01" } };
+    GDBusConnection *bus = client();
+    GError *error = NULL;
+    ImsSim *sim;
+
+    /* EF_IMPU not read (yet) */
+    set_modems(m, 1);
+    set_isim(TRUE, "u@ims.example", "ims.example", NULL);
+    sim = ims_sim_read(bus, NULL, &error);
+    g_assert_no_error(error);
+    g_assert_cmpstr(sim->isim, ==, "/ril_0/isim");
+    g_assert_true(sim->isim_pending);
+    /* dropped: as a card without an ISIM */
+    ims_sim_drop_isim(sim);
+    g_assert_false(sim->isim_pending);
+    g_assert_null(sim->isim);
+    g_assert_null(sim->impi);
+    g_assert_null(sim->domain);
+    g_assert_cmpstr(sim->usim, ==, "/ril_0/usim");
+    ims_sim_free(sim);
+
+    /* all three in */
+    set_isim(TRUE, "u@ims.example", "ims.example", "sip:u@ims.example");
+    sim = ims_sim_read(bus, NULL, &error);
+    g_assert_no_error(error);
+    g_assert_false(sim->isim_pending);
+    g_assert_cmpstr(sim->impi, ==, "u@ims.example");
+    g_assert_cmpstr(sim->domain, ==, "ims.example");
+    g_assert_cmpstr(sim->impu, ==, "sip:u@ims.example");
+    ims_sim_free(sim);
+
+    /* no ISIM: never pending */
+    set_isim(FALSE, NULL, NULL, NULL);
+    sim = ims_sim_read(bus, NULL, &error);
+    g_assert_no_error(error);
+    g_assert_false(sim->isim_pending);
+    g_assert_null(sim->isim);
+    ims_sim_free(sim);
+    g_object_unref(bus);
+}
+
+static void count_reset(const char *isim_err)
+{
+    g_mutex_lock(&lock);
+    usim_akas = isim_akas = 0;
+    isim_error = isim_err;
+    g_mutex_unlock(&lock);
+}
+
+/* IMS AKA on the ISIM; the USIM when the ISIM cannot (no ISimApplication,
+ * the card refusing); not when it is only busy */
+static void test_isim_aka(void)
+{
+    const FakeModem m[] = { { "/ril_0", TRUE, TRUE, TRUE, "001010123456789", "001", "01" } };
+    GDBusConnection *bus = client();
+    GError *error = NULL;
+    ImsSim *sim;
+    AkaSeen seen;
+
+    set_modems(m, 1);
+    set_isim(TRUE, "u@ims.example", "ims.example", "sip:u@ims.example");
+    sim = ims_sim_read(bus, NULL, &error);
+    g_assert_no_error(error);
+
+    count_reset(NULL);
+    aka_once(bus, sim, NULL, &seen);
+    g_assert_cmpint(seen.result, ==, IMS_AKA_OK);
+    g_assert_cmpuint(isim_akas, ==, 1);
+    g_assert_cmpuint(usim_akas, ==, 0);
+
+    count_reset("org.freedesktop.DBus.Error.UnknownMethod");
+    aka_once(bus, sim, NULL, &seen);
+    g_assert_cmpint(seen.result, ==, IMS_AKA_OK);
+    g_assert_cmpuint(isim_akas, ==, 1);
+    g_assert_cmpuint(usim_akas, ==, 1);
+
+    count_reset("org.ofono.Error.Failed");
+    aka_once(bus, sim, "org.ofono.Error.Failed", &seen);
+    g_assert_cmpint(seen.result, ==, IMS_AKA_FAILED);
+    g_assert_false(seen.busy);
+    g_assert_cmpuint(usim_akas, ==, 1);
+
+    count_reset("org.ofono.Error.InProgress");
+    aka_once(bus, sim, NULL, &seen);
+    g_assert_cmpint(seen.result, ==, IMS_AKA_FAILED);
+    g_assert_true(seen.busy);
+    g_assert_cmpuint(usim_akas, ==, 0);
+
+    count_reset(NULL);
+    set_isim(FALSE, NULL, NULL, NULL);
+    ims_sim_free(sim);
+    g_object_unref(bus);
+}
+
 int main(int argc, char **argv)
 {
     int rc;
@@ -578,6 +743,8 @@ int main(int argc, char **argv)
     g_test_add_func("/ofono/change-usable", test_change_usable);
     g_test_add_func("/ofono/watch", test_watch);
     g_test_add_func("/ofono/aka", test_aka);
+    g_test_add_func("/ofono/isim-identities", test_isim_identities);
+    g_test_add_func("/ofono/isim-aka", test_isim_aka);
     rc = g_test_run();
 
     g_main_loop_quit(fake_loop);

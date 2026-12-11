@@ -79,6 +79,7 @@ typedef struct {
     gboolean media_on;
     gboolean remote_held;            /* the far end holds us (its last offer) */
     char *media_key;                 /* what the running media was started for */
+    char *routed_peer;               /* media address given a host route */
     guint64 sdp_id;
     guint sdp_ver;
     /* our offer went in a 200 to a re-INVITE without one: the far end's
@@ -126,6 +127,7 @@ struct _ImsCalls {
     GString *dtmf_queue;
     guint dtmf_timer;
     gboolean dtmf_down;
+    guint ringback_call;              /* the call the local ringback is for; 0: none */
 };
 
 /* ----------------------------------------------------------- helpers */
@@ -406,6 +408,21 @@ static void changed(ImsCalls *calls)
         calls->changed(calls, calls->user_data);
 }
 
+/* The local ringback belongs to one call: another call's changes leave it */
+static void ringback_on(Call *c)
+{
+    c->calls->ringback_call = c->id;
+    ims_tones_ringback(TRUE);
+}
+
+static void ringback_off(Call *c)
+{
+    if (c->calls->ringback_call != c->id)
+        return;
+    c->calls->ringback_call = 0;
+    ims_tones_ringback(FALSE);
+}
+
 static void set_state(Call *c, ImsCallState s)
 {
     if (c->state == s)
@@ -413,6 +430,8 @@ static void set_state(Call *c, ImsCallState s)
     g_message("%s %u: %s -> %s", c->is_conf ? "conference" : "call", c->id,
               ims_call_state_name(c->state), ims_call_state_name(s));
     c->state = s;
+    if (s != IMS_CALL_ALERTING)
+        ringback_off(c);
     if (c->is_conf && (s == IMS_CALL_ACTIVE || s == IMS_CALL_HELD)) {
         /* the parties go with it */
         for (GList *l = c->calls->calls; l; l = l->next) {
@@ -458,6 +477,8 @@ static void call_free(Call *c)
 {
     op_finish(c, FALSE);
     ims_media_free(c->media);
+    ims_netcfg_unroute_peer(c->routed_peer);
+    g_free(c->routed_peer);
     ims_sdp_media_clear(&c->remote);
     g_free(c->media_key);
     if (c->pracked)
@@ -503,7 +524,10 @@ static void end_call(Call *c, ImsCallEnd why)
     calls->calls = g_list_remove(calls->calls, c);
     /* out of the list first: a failed merge's undo must not find it */
     merge_call_gone(calls, c);
+    ringback_off(c);
     call_free(c);                     /* fails a request still in flight */
+    if (!calls->calls)
+        ims_tones_stop();
     if (conf) {
         /* the parties were the conference */
         GList *l = calls->calls;
@@ -581,6 +605,18 @@ static void start_media(Call *c)
         return;
     g_free(c->media_key);
     c->media_key = g_steal_pointer(&key);
+    /* a kernel without policy routing needs a route to the media peer over
+     * the IMS PDN; the main default route may go elsewhere */
+    if (g_strcmp0(c->routed_peer, c->remote.addr)) {
+        ims_netcfg_unroute_peer(c->routed_peer);
+        g_clear_pointer(&c->routed_peer, g_free);
+        if (ims_netcfg_route_peer(c->remote.addr, &e)) {
+            c->routed_peer = g_strdup(c->remote.addr);
+        } else {
+            g_warning("call %u: media route: %s", c->id, e->message);
+            g_clear_error(&e);
+        }
+    }
     if (!ims_media_start(c->media, &c->remote, &e)) {
         g_warning("call %u: media: %s", c->id, e->message);
         g_error_free(e);
@@ -1391,7 +1427,9 @@ static void invite_response(Call *c, int code, const char *sdp)
     g_string_append_printf(extra, "Contact: %s\r\nAllow: " CALL_ALLOW "\r\n", contact);
     if (code > 100 && code < 200 && c->reliable_18x)
         g_string_append_printf(extra, "Require: 100rel\r\nRSeq: %u\r\n", ++c->rseq);
-    if (code >= 200 && code < 300) {
+    /* TS 24.229 5.1.4.1: in every response to the INVITE but the 100; AT&T
+     * CANCELs a call whose 180 lacks it ("480 Invalid Location") */
+    if (code > 100 && code < 300) {
         g_autofree char *pani = ims_reg_pani(c->calls->reg);
 
         g_string_append_printf(extra, "P-Access-Network-Info: %s\r\n", pani);
@@ -1520,6 +1558,19 @@ static void mo_response(Call *c, osip_message_t *msg)
             send_prack(c, msg, (guint32)strtoul(rseq, NULL, 10));
         if (code == 180 || code == 183)
             set_state(c, IMS_CALL_ALERTING);
+        {
+            /* 3GPP TS 24.628: the UE plays the ringing tone itself on a
+             * 180 unless the network authorizes early media; a later 18x
+             * that authorizes it (a 183 with the network's announcement)
+             * takes over from ours */
+            g_autofree char *pem = hdr(msg, "p-early-media", 0);
+            gboolean early = pem && (strstr(pem, "sendrecv") || strstr(pem, "sendonly"));
+
+            if (early)
+                ringback_off(c);
+            else if (code == 180)
+                ringback_on(c);
+        }
         return;
     }
     if (code >= 200 && code < 300) {
@@ -2381,12 +2432,17 @@ static gboolean dtmf_step(gpointer data)
 
     calls->dtmf_timer = 0;
     if (!c) {
+        /* the call went with a key down: its RTP event went with the
+         * media, but the local tone would keep sounding */
+        if (calls->dtmf_down)
+            ims_tones_dtmf(0, FALSE);
         g_string_truncate(calls->dtmf_queue, 0);
         calls->dtmf_down = FALSE;
         return G_SOURCE_REMOVE;
     }
     if (calls->dtmf_down) {
         ims_media_dtmf(c->media, 0, FALSE);
+        ims_tones_dtmf(0, FALSE);
         calls->dtmf_down = FALSE;
         if (calls->dtmf_queue->len)
             calls->dtmf_timer = g_timeout_add(DTMF_GAP_MS, dtmf_step, calls);
@@ -2398,6 +2454,7 @@ static gboolean dtmf_step(gpointer data)
         g_string_erase(calls->dtmf_queue, 0, 1);
         if (ims_media_dtmf(c->media, key, TRUE)) {
             g_message("call %u: DTMF %c", c->id, key);
+            ims_tones_dtmf(key, TRUE);
             calls->dtmf_down = TRUE;
             calls->dtmf_timer = g_timeout_add(DTMF_TONE_MS, dtmf_step, calls);
             break;

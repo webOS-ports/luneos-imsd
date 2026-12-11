@@ -103,6 +103,14 @@ void ims_media_stop(ImsMedia *m)
     g_string_append(events, "media-stop ");
 }
 void ims_media_free(ImsMedia *m) { (void)m; }
+
+/* the local tones (tones.c) play through GStreamer: their state here */
+static gboolean ringback_playing;
+static char keypad_key;            /* the keypad tone sounding, 0: none */
+
+void ims_tones_ringback(gboolean on) { ringback_playing = on; }
+void ims_tones_dtmf(char key, gboolean start) { keypad_key = start ? key : 0; }
+void ims_tones_stop(void) { ringback_playing = FALSE; keypad_key = 0; }
 void ims_audiod_report(const char *lines_json) { (void)lines_json; }
 
 /* --------------------------------------------------------- the calls */
@@ -148,6 +156,8 @@ static ImsCalls *setup(void)
     flow_failures = 0;
     media_starts = 0;
     media_stops = 0;
+    ringback_playing = FALSE;
+    keypad_key = 0;
     return ims_calls_new(&fake_reg, changed, disconnected, NULL, NULL);
 }
 
@@ -1754,6 +1764,103 @@ static void test_conference_subscribe_refused(void)
     teardown(calls);
 }
 
+/* ------------------------------------------------------- local tones */
+
+static gboolean quit_cb_tones(gpointer data)
+{
+    *(gboolean *)data = TRUE;
+    return G_SOURCE_REMOVE;
+}
+
+/* our ringback on a plain 180; a later 183 that authorizes early media
+ * (the network's own ringback or announcement) takes over */
+static void test_ringback_then_early_media(void)
+{
+    ImsCalls *calls = setup();
+    g_autofree char *invite = NULL, *r180 = NULL, *r183 = NULL;
+    g_autofree char *s183 = sdp(30000, "sendrecv");
+
+    g_assert_cmpuint(ims_calls_dial(calls, "+31600000000", NULL), ==, 1);
+    invite = g_strdup(last_sent());
+    r180 = invite_response(invite, 180, "Ringing", NULL, NULL);
+    feed(r180);
+    g_assert_true(ringback_playing);
+    r183 = invite_response(invite, 183, "Session Progress",
+                           "P-Early-Media: sendrecv\r\n", s183);
+    feed(r183);
+    g_assert_false(ringback_playing);
+    g_assert_cmpuint(media_starts, ==, 1);
+    teardown(calls);
+}
+
+/* a 180 that authorizes early media itself: no ringback of ours */
+static void test_no_ringback_with_early_media(void)
+{
+    ImsCalls *calls = setup();
+    g_autofree char *invite = NULL, *r180 = NULL;
+    g_autofree char *s180 = sdp(30000, "sendrecv");
+
+    g_assert_cmpuint(ims_calls_dial(calls, "+31600000000", NULL), ==, 1);
+    invite = g_strdup(last_sent());
+    r180 = invite_response(invite, 180, "Ringing", "P-Early-Media: sendonly\r\n", s180);
+    feed(r180);
+    g_assert_false(ringback_playing);
+    teardown(calls);
+}
+
+/* the ringback is the ringing call's: the held call's far end hanging up
+ * leaves it */
+static void test_ringback_owned_by_call(void)
+{
+    ImsCalls *calls = setup();
+    g_autofree char *invite = NULL, *r180 = NULL;
+
+    incoming_answered(calls);
+    g_assert_cmpuint(ims_calls_dial(calls, "+31633333333", NULL), ==, 2);
+    answer_last_reinvite("recvonly");               /* call 1 held, the INVITE goes */
+    invite = g_strdup(last_sent());
+    g_assert_true(g_str_has_prefix(invite, "INVITE tel:+31633333333 "));
+    r180 = invite_response(invite, 180, "Ringing", NULL, NULL);
+    feed(r180);
+    g_assert_true(ringback_playing);
+    feed("BYE sip:me@10.0.0.2:5060 SIP/2.0\r\n"
+         "Via: SIP/2.0/TCP 10.0.0.1:5060;branch=z9hG4bKbye\r\n"
+         "From: <sip:+31611111111@ims.example.org>;tag=far\r\n"
+         "To: <sip:me@ims.example.org>;tag=x\r\nCall-ID: in1@far\r\nCSeq: 3 BYE\r\n"
+         "Content-Length: 0\r\n\r\n");
+    g_assert_cmpstr(state_of(calls, 1), ==, "");
+    g_assert_true(ringback_playing);
+    teardown(calls);
+}
+
+static void run_ms(guint ms)
+{
+    gboolean done = FALSE;
+    guint id = g_timeout_add(ms, quit_cb_tones, &done);
+
+    while (!done)
+        g_main_context_iteration(NULL, TRUE);
+    (void)id;
+}
+
+/* a key held when the call goes (another call stays, so the keypad
+ * pipeline is not torn down with the last call): its tone stops */
+static void test_keypad_tone_stops_with_call(void)
+{
+    ImsCalls *calls = setup();
+    g_autofree char *in2 = second_invite("in2@far", "+31622222222");
+
+    incoming_answered(calls);
+    feed(in2);                                       /* waiting: stays */
+    g_assert_true(ims_calls_send_tones(calls, "5", NULL));
+    run_ms(20);
+    g_assert_cmpint(keypad_key, ==, '5');
+    g_assert_true(ims_calls_hangup(calls, 1, IMS_CALL_HANGUP_TERMINATE, NULL));
+    run_ms(400);
+    g_assert_cmpint(keypad_key, ==, 0);
+    teardown(calls);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -1807,5 +1914,9 @@ int main(int argc, char **argv)
                     test_conference_party_by_asserted_number);
     g_test_add_func("/call/invite-unanswered", test_invite_unanswered);
     g_test_add_func("/call/invite-heard", test_invite_heard);
+    g_test_add_func("/call/ringback-then-early-media", test_ringback_then_early_media);
+    g_test_add_func("/call/no-ringback-with-early-media", test_no_ringback_with_early_media);
+    g_test_add_func("/call/ringback-owned-by-call", test_ringback_owned_by_call);
+    g_test_add_func("/call/keypad-tone-stops-with-call", test_keypad_tone_stops_with_call);
     return g_test_run();
 }

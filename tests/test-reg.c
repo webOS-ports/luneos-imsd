@@ -14,6 +14,8 @@
 
 static gboolean sim_ok;           /* ims_sim_read finds a SIM */
 static guint sim_reads;
+static gboolean sim_isim_pending; /* ... with ISIM identities not all read */
+static guint isim_drops;
 static gboolean tp_ok;            /* ims_transport_new gives sockets */
 static guint sends;
 static GString *last_sent;        /* the last message reg.c sent */
@@ -43,7 +45,18 @@ ImsSim *ims_sim_read(GDBusConnection *bus, const char *modem, GError **error)
     sim->mcc = g_strdup("001");
     sim->mnc = g_strdup("01");
     sim->usim = g_strdup("/ril_0/usim");
+    if (sim_isim_pending) {
+        sim->isim = g_strdup("/ril_0/isim");
+        sim->isim_pending = TRUE;
+    }
     return sim;
+}
+
+void ims_sim_drop_isim(ImsSim *sim)
+{
+    isim_drops++;
+    g_clear_pointer(&sim->isim, g_free);
+    sim->isim_pending = FALSE;
 }
 
 void ims_sim_free(ImsSim *sim)
@@ -56,6 +69,7 @@ void ims_sim_free(ImsSim *sim)
     g_free(sim->mnc);
     g_free(sim->imei);
     g_free(sim->usim);
+    g_free(sim->isim);
     g_free(sim);
 }
 
@@ -179,6 +193,26 @@ gboolean ims_xfrm_install(ImsSaSet *set, GError **error)
     return TRUE;
 }
 
+static guint fw_opens, fw_closes;
+static char *fw_addr;                  /* of the last hole opened */
+static guint16 fw_port;
+
+gboolean ims_fw_allow(const char *addr, guint16 port, gboolean add, GError **error)
+{
+    (void)error;
+    if (add) {
+        fw_opens++;
+        g_free(fw_addr);
+        fw_addr = g_strdup(addr);
+        fw_port = port;
+    } else {
+        fw_closes++;
+        g_assert_cmpstr(addr, ==, fw_addr);
+        g_assert_cmpuint(port, ==, fw_port);
+    }
+    return TRUE;
+}
+
 void ims_sa_set_free(ImsSaSet *set)
 {
     if (!set)
@@ -294,7 +328,9 @@ static ImsReg *setup(const char *modem)
 
     sim_ok = FALSE;
     tp_ok = FALSE;
-    sim_reads = sends = watches = watches_freed = 0;
+    sim_isim_pending = FALSE;
+    sim_reads = sends = watches = watches_freed = isim_drops = 0;
+    fw_opens = fw_closes = 0;
     g_string_truncate(logged, 0);
     reg = ims_reg_new(bus, modem, NULL, NULL);
     g_object_unref(bus);
@@ -351,6 +387,29 @@ static void test_usable_retries_now(void)
     g_assert_cmpuint(sim_reads, ==, 2);
     g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_FAILED);   /* no sockets */
     g_assert_nonnull(strstr(logged->str, "modem or SIM usable: retrying now"));
+
+    ims_env_free(env);
+    teardown_reg(reg);
+}
+
+/* back on LTE after losing coverage: a failed registration retries now,
+ * and only a failed one */
+static void test_retry_now(void)
+{
+    ImsReg *reg = setup(NULL);
+    ImsEnv *env = tunnel();
+
+    ims_reg_retry_now(reg, "on LTE again");          /* idle: nothing */
+    g_assert_null(strstr(logged->str, "on LTE again"));
+    ims_reg_start(reg, env);
+    g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_FAILED);
+    run_until_reads(2, 600);
+    g_assert_cmpuint(sim_reads, ==, 1);
+    sim_ok = TRUE;
+    ims_reg_retry_now(reg, "on LTE again");
+    run_until_reads(2, 3000);
+    g_assert_cmpuint(sim_reads, ==, 2);
+    g_assert_nonnull(strstr(logged->str, "on LTE again: retrying now"));
 
     ims_env_free(env);
     teardown_reg(reg);
@@ -1110,6 +1169,98 @@ static void test_usable_after_stop(void)
     teardown_reg(reg);
 }
 
+/* the firewall hole for the protected server port: opened with the SAs,
+ * to the IMS address, closed with them */
+static void test_firewall(void)
+{
+    ImsReg *reg = setup(NULL);
+    ImsEnv *env = tunnel();
+
+    sim_ok = TRUE;
+    tp_ok = TRUE;
+    ims_reg_start(reg, env);
+    g_assert_cmpuint(fw_opens, ==, 0);
+    register_fully();
+    g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_REGISTERED);
+    g_assert_cmpuint(fw_opens, ==, 1);
+    g_assert_cmpstr(fw_addr, ==, "10.0.0.2");
+    g_assert_cmpuint(fw_port, ==, ims_reg_port_us(reg));
+    g_assert_cmpuint(fw_closes, ==, 0);
+    ims_reg_abandon(reg);
+    g_assert_cmpuint(fw_closes, ==, 1);
+
+    ims_env_free(env);
+    teardown_reg(reg);
+    g_assert_cmpuint(fw_closes, ==, 1);
+}
+
+/* an ISIM whose identities oFono has not all read: looked at again soon,
+ * not counted as a failure; after a while, the derived identities */
+static void test_isim_wait(void)
+{
+    ImsReg *reg = setup(NULL);
+    ImsEnv *env = tunnel();
+
+    sim_ok = TRUE;
+    sim_isim_pending = TRUE;
+    ims_reg_start(reg, env);
+    g_assert_cmpuint(sim_reads, ==, 1);
+    g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_REGISTERING);   /* not failed */
+    g_assert_nonnull(strstr(logged->str, "ISIM identities not all read yet"));
+    g_assert_null(strstr(logged->str, "retrying in"));
+    run_until_reads(3, 1000);
+    g_assert_cmpuint(sim_reads, ==, 3);
+    g_assert_cmpuint(isim_drops, ==, 0);
+
+    /* oFono signalling an identity: at once */
+    watch_func(watch_data);
+    run_until_reads(4, 1000);
+    g_assert_cmpuint(sim_reads, ==, 4);
+
+    /* past ISIM_WAIT_MS: registered as without an ISIM (here: no sockets) */
+    run_until_reads(100, 600);
+    g_assert_cmpuint(isim_drops, ==, 1);
+    g_assert_nonnull(strstr(logged->str, "registering with the IMSI-derived identities"));
+    g_assert_nonnull(strstr(logged->str, "no sockets"));
+
+    ims_env_free(env);
+    teardown_reg(reg);
+}
+
+/* back on LTE: an early retry, but not after a rejection and not twice in
+ * a minute */
+static void test_coverage_retry(void)
+{
+    ImsReg *reg = setup(NULL);
+    ImsEnv *env = tunnel();
+
+    ims_reg_start(reg, env);                       /* no SIM: not a rejection */
+    g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_FAILED);
+    ims_reg_retry_on_coverage(reg);
+    run_until_reads(2, 3000);
+    g_assert_cmpuint(sim_reads, ==, 2);
+    ims_reg_retry_on_coverage(reg);                /* again at once: no */
+    run_until_reads(3, 600);
+    g_assert_cmpuint(sim_reads, ==, 2);
+    ims_env_free(env);
+    teardown_reg(reg);
+
+    reg = setup(NULL);
+    env = tunnel();
+    sim_ok = TRUE;
+    tp_ok = TRUE;
+    ims_reg_start(reg, env);
+    answer(403, "Forbidden", NULL);
+    g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_FAILED);
+    ims_reg_retry_on_coverage(reg);
+    run_until_reads(2, 600);
+    g_assert_cmpuint(sim_reads, ==, 1);
+    g_assert_nonnull(strstr(logged->str, "keeping the backoff"));
+
+    ims_env_free(env);
+    teardown_reg(reg);
+}
+
 int main(int argc, char **argv)
 {
     int rc;
@@ -1123,6 +1274,7 @@ int main(int argc, char **argv)
                       log_handler, NULL);
     g_test_add_func("/reg/watch-lifetime", test_watch_lifetime);
     g_test_add_func("/reg/usable-retries-now", test_usable_retries_now);
+    g_test_add_func("/reg/retry-now", test_retry_now);
     g_test_add_func("/reg/usable-resets-backoff", test_usable_resets_backoff);
     g_test_add_func("/reg/usable-without-tunnel", test_usable_without_tunnel);
     g_test_add_func("/reg/usable-while-registering", test_usable_while_registering);
@@ -1145,8 +1297,12 @@ int main(int argc, char **argv)
     g_test_add_func("/reg/switch-to-nothing-unregistered", test_switch_to_nothing_unregistered);
     g_test_add_func("/reg/switch-then-stop", test_switch_then_stop);
     g_test_add_func("/reg/switch-no-answer", test_switch_no_answer);
+    g_test_add_func("/reg/firewall", test_firewall);
+    g_test_add_func("/reg/isim-wait", test_isim_wait);
+    g_test_add_func("/reg/coverage-retry", test_coverage_retry);
     rc = g_test_run();
     g_free(watch_modem);
+    g_free(fw_addr);
     g_string_free(logged, TRUE);
     g_string_free(last_sent, TRUE);
     return rc;

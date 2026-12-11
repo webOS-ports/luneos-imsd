@@ -32,12 +32,12 @@ with_vc_plugin = ofono.found() and cc.has_header_symbol('ofono/voicecall.h',
   'ofono_voicecall_ext_register', dependencies : ofono_headers,
   prefix : '#include <ofono/types.h>')
 
-core = static_library('imsdcore', 'src/addr.c', 'src/auth.c', 'src/env.c', 'src/sdp.c', 'src/amr.c', 'src/rp.c', 'src/netcfg.c',
+core = static_library('imsdcore', 'src/addr.c', 'src/auth.c', 'src/env.c', 'src/sdp.c', 'src/amr.c', 'src/rp.c', 'src/netcfg.c', 'src/fw.c',
   dependencies : [glib, gio])
 
 executable('luneos-imsd',
   'src/main.c', 'src/dhcp6.c', 'src/ofono.c', 'src/pdn.c', 'src/reg.c', 'src/sms.c', 'src/transport.c', 'src/xfrm.c',
-  'src/call.c', 'src/media.c', 'src/audiod.c', 'src/modemims.c',
+  'src/call.c', 'src/media.c', 'src/audiod.c', 'src/modemims.c', 'src/tones.c',
   c_args : with_plugin ? ['-DIMSD_OFONO_PLUGIN=1'] : [],
   link_with : [core, aec],
   dependencies : [glib, gio, giounix, osip, gst, ls2],
@@ -108,9 +108,17 @@ test_call = executable('test-call', 'tests/test-call.c', 'src/call.c',
   include_directories : include_directories('src'))
 test('call', test_call)
 
+# the local call tones into a fakesink, with a quick ringback cadence
+test_tones = executable('test-tones', 'tests/test-tones.c', 'src/tones.c',
+  c_args : ['-DTONE_SINK="fakesink sync=true"', '-DRINGBACK_ON_MS=30', '-DRINGBACK_OFF_MS=30'],
+  link_with : core, dependencies : [glib, gio, gst],
+  include_directories : include_directories('src'))
+test('tones', test_tones)
+
 # the registration's retries with a fake SIM, transport and modem watch
 test_reg = executable('test-reg', 'tests/test-reg.c', 'src/reg.c',
-  c_args : ['-DMODEM_KICK_MS=100', '-DSIM_BUSY_MS=50', '-DFRESH_TIMEOUT_S=1'],
+  c_args : ['-DMODEM_KICK_MS=100', '-DSIM_BUSY_MS=50', '-DFRESH_TIMEOUT_S=1',
+    '-DISIM_RETRY_MS=50', '-DISIM_WAIT_MS=300'],
   link_with : core, dependencies : [glib, gio, osip],
   include_directories : include_directories('src'))
 test('reg', test_reg)

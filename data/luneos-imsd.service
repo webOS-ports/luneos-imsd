@@ -1,7 +1,9 @@
 [Unit]
 Description=IMS client over the VoWiFi tunnel
-# set by luneos-device-config when deviceinfo_vowifi_userspace="true"
-ConditionPathExists=/run/luneos-device/vowifi-userspace
+# set by luneos-device-config when deviceinfo_vowifi_userspace="true", or
+# deviceinfo_ims_userspace="true" (IMS over the modem's LTE IMS PDN only)
+ConditionPathExists=|/run/luneos-device/vowifi-userspace
+ConditionPathExists=|/run/luneos-device/ims-userspace
 After=luneos-vowifi.service ofono.service dbus.service
 Wants=luneos-vowifi.service
 
@@ -12,6 +14,11 @@ Wants=luneos-vowifi.service
 # it into words; unset or absent, imsd runs with its defaults.
 EnvironmentFile=-/run/luneos-device/imsd.env
 ExecStart=/usr/sbin/luneos-imsd $IMSD_ARGS
+# Requests from the P-CSCF (an incoming INVITE, a NOTIFY) come in on the
+# protected server port over the sec-agree SAs, which the host firewall's
+# conntrack rules do not let in. imsd itself opens a hole for each
+# registration, only to its IMS address and protected server port and only
+# for IPsec transport mode, and closes it with the SAs (src/fw.c).
 # The system PulseAudio's socket. The session's XDG_RUNTIME_DIR belongs to
 # the compositor's user: libpulse warned about it at every call's media
 # start before falling back to the system server.

@@ -396,6 +396,20 @@ static void got_contexts(GObject *src, GAsyncResult *res, gpointer data)
             g_message("IMS PDN not usable: %s", e->message);
         }
         g_clear_error(&e);
+        /* set up before, and its address gone from the interface since: the
+         * modem gave the bearer a new one (seen at boot, 2026-12-09) while the
+         * context still shows the old. Down and up again for the new one. */
+        if (env && pdn->env && ims_env_equal(env, pdn->env) && !pdn->in_call &&
+            !pdn->frozen && !pdn->deactivating && !ims_netcfg_addr_present(env)) {
+            g_message("IMS address %s gone from %s: renewing the IMS context", env->vip,
+                      env->iface);
+            ims_env_free(env);
+            env = NULL;
+            pdn->deactivating = TRUE;
+            call(pdn, path, "org.ofono.ConnectionContext", "SetProperty",
+                 g_variant_new("(sv)", "Active", g_variant_new_boolean(FALSE)), NULL,
+                 deactivate_done);
+        }
     }
     pdn->ctx_active = active;
     if (!active)

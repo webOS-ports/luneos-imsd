@@ -24,6 +24,8 @@ char *ims_home_domain(const ImsSim *sim)
 {
     g_autofree char *m = mnc3(sim);
 
+    if (sim->domain)
+        return g_strdup(sim->domain);
     return g_strdup_printf("ims.mnc%s.mcc%s.3gppnetwork.org", m, sim->mcc);
 }
 
@@ -51,15 +53,21 @@ char *ims_conf_factory(const ImsSim *sim)
 
 char *ims_impi(const ImsSim *sim)
 {
-    g_autofree char *d = ims_home_domain(sim);
+    g_autofree char *d = NULL;
 
+    if (sim->impi)
+        return g_strdup(sim->impi);
+    d = ims_home_domain(sim);
     return g_strdup_printf("%s@%s", sim->imsi, d);
 }
 
 char *ims_temp_impu(const ImsSim *sim)
 {
-    g_autofree char *d = ims_home_domain(sim);
+    g_autofree char *d = NULL;
 
+    if (sim->impu)
+        return g_strdup(sim->impu);
+    d = ims_home_domain(sim);
     return g_strdup_printf("sip:%s@%s", sim->imsi, d);
 }
 

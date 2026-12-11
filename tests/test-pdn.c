@@ -311,6 +311,14 @@ gboolean ims_netcfg_up(ImsEnv *env, GError **error)
     return TRUE;
 }
 
+static gboolean addr_gone;
+
+gboolean ims_netcfg_addr_present(const ImsEnv *env)
+{
+    (void)env;
+    return !addr_gone;
+}
+
 void ims_netcfg_down(const ImsEnv *env)
 {
     (void)env;
@@ -1101,6 +1109,34 @@ static void test_release_refused(void)
     stop(pdn);
 }
 
+/* the address taken off the interface under us (the modem gave the bearer
+ * a new one): the PDN goes down and the context is deactivated, to come
+ * back with the new address; while it is there, nothing happens */
+static void test_addr_gone(void)
+{
+    ImsPdn *pdn;
+    guint before = count(&ctx.deactivations);
+
+    set_ctx(TRUE, "2001:db8:1:2::3", "2001:db8::5", NULL);
+    pdn = start(NULL);
+    run_until(changes_reach, 1);
+    g_assert_nonnull(last);
+    set_ctx(TRUE, "2001:db8:1:2::3", "2001:db8::5", NULL);
+    settle();
+    drain();
+    g_assert_nonnull(last);
+    g_assert_cmpuint(count(&ctx.deactivations), ==, before);
+
+    addr_gone = TRUE;
+    set_ctx(TRUE, "2001:db8:1:2::3", "2001:db8::5", NULL);
+    settle();
+    drain();
+    addr_gone = FALSE;
+    g_assert_null(last);
+    g_assert_cmpuint(count(&ctx.deactivations), ==, before + 1);
+    stop(pdn);
+}
+
 int main(int argc, char **argv)
 {
     int r;
@@ -1115,6 +1151,7 @@ int main(int argc, char **argv)
     g_mutex_unlock(&lock);
 
     g_test_add_func("/pdn/own-pcscf", test_own_pcscf);
+    g_test_add_func("/pdn/addr-gone", test_addr_gone);
     g_test_add_func("/pdn/dhcp6-pcscf", test_dhcp6_pcscf);
     g_test_add_func("/pdn/dhcp6-silent", test_dhcp6_silent);
     g_test_add_func("/pdn/dhcp6-nothing", test_dhcp6_nothing);

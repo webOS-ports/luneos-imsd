@@ -641,8 +641,15 @@ static void choose_bearer(Imsd *d)
 /* attached on LTE or not, the context up or down */
 static void lte_ready_changed(ImsPdn *pdn, gpointer data)
 {
-    (void)pdn;
-    choose_bearer(data);
+    Imsd *d = data;
+
+    /* back on LTE after a loss of coverage: a registration that failed
+     * meanwhile need not wait out its backoff (up to an hour); but not one
+     * the network refused, and not more than once a minute (a flapping
+     * context, the address-gone renewal) */
+    if (ims_pdn_lte_ready(pdn) && ims_pdn_active(pdn))
+        ims_reg_retry_on_coverage(d->reg);
+    choose_bearer(d);
 }
 
 static void pdn_changed(ImsPdn *pdn, const ImsEnv *env, gpointer data)

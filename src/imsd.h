@@ -69,10 +69,24 @@ char *ims_sip_host(const char *addr);
 gboolean ims_sip_host_is(const char *host, const char *addr);
 
 /* the LTE IMS PDN's interface: link up, address (unless it is there
- * already), a source rule and a default route in imsd's own table; and
- * undone */
+ * already), a source rule and a default route in imsd's own table, or on a
+ * kernel without policy routing host routes to the P-CSCFs in the main
+ * table; and undone, host routes included */
 gboolean ims_netcfg_up(ImsEnv *env, GError **error);
 void ims_netcfg_down(const ImsEnv *env);
+/* without policy routing, a main-table host route to a media peer for as
+ * long as it has users (each route_peer needs an unroute_peer); otherwise
+ * nothing to do. Only after ims_netcfg_up and before ims_netcfg_down. */
+gboolean ims_netcfg_route_peer(const char *addr, GError **error);
+void ims_netcfg_unroute_peer(const char *addr);
+
+/* the firewall hole for the sec-agree server port (fw.c): udp and tcp to
+ * addr:port, IPsec transport mode only; add or remove */
+gboolean ims_fw_allow(const char *addr, guint16 port, gboolean add, GError **error);
+char **ims_fw_argv(const char *addr, guint16 port, const char *proto, gboolean add);
+/* the PDN's address (vip) still on its interface: the modem may hand the
+ * bearer a new one, and whoever owns the interface swaps it under us */
+gboolean ims_netcfg_addr_present(const ImsEnv *env);
 /* the rtnetlink requests, IPv4 or IPv6 by the addresses, exposed for the
  * tests; 0 if they do not fit or the addresses are not of one family */
 gsize ims_rtnl_link_up(guint8 *buf, gsize size, int ifindex);
@@ -82,6 +96,8 @@ gsize ims_rtnl_rule(guint8 *buf, gsize size, gboolean add, const char *from, gui
                     guint32 priority);
 gsize ims_rtnl_default_route(guint8 *buf, gsize size, gboolean add, int ifindex,
                              const char *gateway, const char *src, guint32 table);
+gsize ims_rtnl_host_route(guint8 *buf, gsize size, gboolean add, int ifindex,
+                          const char *dst, const char *gateway, const char *src);
 
 /* a feature (voice, SMS) from its default and its --x / --no-x switches;
  * --no-x wins */
@@ -214,7 +230,21 @@ typedef struct {
     char *mnc;
     char *imei;
     char *usim;                     /* USimApplication object path */
+    /* the ISIM's identities, where oFono read them (TS 31.103 4.2.2-4.2.4);
+     * NULL: the ones derived from the IMSI (TS 23.003 13.3-13.4B) */
+    char *impi;
+    char *impu;
+    char *domain;
+    char *isim;                     /* ISimApplication object path, if the card has one */
+    /* the card has an ISIM, but oFono has not read all three of its
+     * identities (yet): registering now would mix the ISIM's with derived
+     * ones, which the network rejects. Wait, or ims_sim_drop_isim(). */
+    gboolean isim_pending;
 } ImsSim;
+
+/* register as a card without an ISIM: the identities derived from the IMSI,
+ * and AKA on the USIM (for an ISIM whose identities cannot be read) */
+void ims_sim_drop_isim(ImsSim *sim);
 
 ImsSim *ims_sim_read(GDBusConnection *bus, const char *modem, GError **error);
 void ims_sim_free(ImsSim *sim);
@@ -389,6 +419,12 @@ void ims_reg_stop(ImsReg *reg, GCallback done, gpointer user_data);
 /* register over env instead: when registered over a bearer that is still
  * there (old_reachable), de-register over it first, then register anew */
 void ims_reg_switch(ImsReg *reg, const ImsEnv *env, gboolean old_reachable);
+/* the network is back (LTE regained): a registration waiting out its
+ * backoff tries again now, from the shortest backoff */
+void ims_reg_retry_now(ImsReg *reg, const char *why);
+/* the same on regaining LTE, but not after the network refused the last
+ * registration, and at most once a minute */
+void ims_reg_retry_on_coverage(ImsReg *reg);
 /* the tunnel went away: drop the registration without a de-REGISTER */
 void ims_reg_abandon(ImsReg *reg);
 ImsRegState ims_reg_state(ImsReg *reg);
@@ -482,6 +518,11 @@ void ims_media_stop(ImsMedia *m);
 /* RTP packets received, and how many of them the jitter buffer played */
 void ims_media_rx_stats(ImsMedia *m, guint *received, guint64 *played);
 void ims_media_free(ImsMedia *m);
+
+/* tones.c: ringback and keypad tones played on the phone itself */
+void ims_tones_ringback(gboolean on);
+void ims_tones_dtmf(char key, gboolean start);
+void ims_tones_stop(void);
 
 /* Voice calls */
 typedef enum {

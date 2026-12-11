@@ -44,6 +44,19 @@
 #define SIM_BUSY_MS 3000
 #endif
 #define SIM_BUSY_TRIES 5
+/* the card's ISIM identities not all read by oFono: look again this often,
+ * for this long, then register as without an ISIM (oFono leaves one unset
+ * for good when its read fails) */
+#ifndef ISIM_RETRY_MS
+#define ISIM_RETRY_MS 3000
+#endif
+#ifndef ISIM_WAIT_MS
+#define ISIM_WAIT_MS 30000
+#endif
+/* back on LTE: an early retry at most this often */
+#ifndef COVERAGE_RETRY_MIN_S
+#define COVERAGE_RETRY_MIN_S 60
+#endif
 #define DEFAULT_EXPIRES 600000
 #define SA_REQID_BASE 0x4d530000u      /* our reqids, apart from charon's */
 
@@ -87,6 +100,11 @@ struct _ImsReg {
     guint32 nc;
     gboolean resynced;
     guint sim_busy;                   /* busy answers in a row */
+    gint64 isim_wait_since;           /* monotonic us; 0: not waiting */
+    gboolean isim_waiting;            /* the timer is the ISIM's next look */
+    gint64 coverage_retry_at;         /* monotonic us of the last one; 0: none */
+    char *fw_addr;                    /* the firewall hole is open to this... */
+    guint16 fw_port;                  /* ... server port; NULL: none */
     gboolean heard;                   /* any answer over this env */
     guint aka_serial;                 /* drops stale AKA replies */
 
@@ -152,16 +170,50 @@ static gboolean free_transport_idle(gpointer data)
     return G_SOURCE_REMOVE;
 }
 
-static void teardown(ImsReg *reg)
+/* the SAs and the firewall hole for their server port go together */
+static void fw_close(ImsReg *reg)
 {
-    clear_timer(&reg->timeout);
-    clear_timer(&reg->timer);
-    reg->aka_serial++;
-    reg->step = STEP_NONE;
+    if (!reg->fw_addr)
+        return;
+    ims_fw_allow(reg->fw_addr, reg->fw_port, FALSE, NULL);
+    g_clear_pointer(&reg->fw_addr, g_free);
+    reg->fw_port = 0;
+}
+
+static void fw_open(ImsReg *reg)
+{
+    GError *e = NULL;
+
+    if (!g_strcmp0(reg->fw_addr, reg->env->vip) && reg->fw_port == reg->port_us)
+        return;
+    fw_close(reg);
+    if (!ims_fw_allow(reg->env->vip, reg->port_us, TRUE, &e)) {
+        g_warning("firewall: %s; requests from the P-CSCF (incoming calls) may not "
+                  "get in", e->message);
+        g_error_free(e);
+        return;
+    }
+    reg->fw_addr = g_strdup(reg->env->vip);
+    reg->fw_port = reg->port_us;
+}
+
+static void drop_sa(ImsReg *reg)
+{
     if (reg->sa) {
         ims_sa_set_free(reg->sa);
         reg->sa = NULL;
     }
+    fw_close(reg);
+}
+
+static void teardown(ImsReg *reg)
+{
+    clear_timer(&reg->timeout);
+    clear_timer(&reg->timer);
+    reg->isim_waiting = FALSE;
+    reg->aka_serial++;
+    reg->step = STEP_NONE;
+    drop_sa(reg);
     /* teardown can run from inside the transport's receive callback, so the
      * transport goes away from an idle callback; on_recv ignores it until */
     if (reg->tp) {
@@ -198,6 +250,7 @@ static gboolean retry_cb(gpointer data)
     ImsEnv *env = reg->env;
 
     reg->timer = 0;
+    reg->isim_waiting = FALSE;
     reg->env = NULL;
     teardown(reg);
     reg->env = env;
@@ -209,25 +262,46 @@ static gboolean retry_cb(gpointer data)
  * a registration waiting out its backoff tries again now, from the
  * shortest backoff. One rejected too often has no retry timer: it waits
  * for a new tunnel. */
-static void modem_usable(gpointer data)
+void ims_reg_retry_now(ImsReg *reg, const char *why)
 {
-    ImsReg *reg = data;
-
-    if (reg->state != IMS_REG_FAILED || !reg->timer)
+    if (!reg || (reg->state != IMS_REG_FAILED && !reg->isim_waiting) || !reg->timer)
         return;
-    g_message("modem or SIM usable: retrying now");
+    g_message("%s: retrying now", why);
     clear_timer(&reg->timer);
     reg->backoff = BACKOFF_MIN_S;
     reg->timer = g_timeout_add(MODEM_KICK_MS, retry_cb, reg);
 }
 
+/* back in coverage: as ims_reg_retry_now, unless the last failure was the
+ * network refusing the registration (that waits out its backoff), or the
+ * last such retry is under a minute old */
+void ims_reg_retry_on_coverage(ImsReg *reg)
+{
+    gint64 now = g_get_monotonic_time();
+
+    if (!reg || reg->state != IMS_REG_FAILED || !reg->timer)
+        return;
+    if (reg->rejections) {
+        g_message("on LTE again: the network refused the last registration; "
+                  "keeping the backoff");
+        return;
+    }
+    if (reg->coverage_retry_at &&
+        now - reg->coverage_retry_at < (gint64)COVERAGE_RETRY_MIN_S * G_USEC_PER_SEC)
+        return;
+    reg->coverage_retry_at = now;
+    ims_reg_retry_now(reg, "on LTE again");
+}
+
+static void modem_usable(gpointer data)
+{
+    ims_reg_retry_now(data, "modem or SIM usable");
+}
+
 static void fail(ImsReg *reg, gboolean rejection, const char *why)
 {
     clear_timer(&reg->timeout);
-    if (reg->sa) {
-        ims_sa_set_free(reg->sa);
-        reg->sa = NULL;
-    }
+    drop_sa(reg);
     reg->step = STEP_NONE;
     set_state(reg, IMS_REG_FAILED);
     if (rejection && ++reg->rejections >= MAX_REJECTIONS) {
@@ -519,6 +593,7 @@ static void aka_done(const ImsAka *aka, gpointer data)
     reg->sa = set;
     g_message("IMS SAs installed (%s/%s, P-CSCF ports %u/%u)", set->alg,
               set->ealg, set->port_pc, set->port_ps);
+    fw_open(reg);
     send_register(reg, STEP_PROTECTED);
 }
 
@@ -867,6 +942,7 @@ void ims_reg_start(ImsReg *reg, const ImsEnv *env)
         reg->rejections = 0;
         reg->backoff = BACKOFF_MIN_S;
         reg->pcscf_idx = 0;
+        reg->isim_wait_since = 0;
     }
     if (!reg->env || reg->halted)
         return;
@@ -877,6 +953,30 @@ void ims_reg_start(ImsReg *reg, const ImsEnv *env)
         g_error_free(error);
         fail(reg, FALSE, "SIM not ready");
         return;
+    }
+    if (reg->sim->isim_pending) {
+        gint64 now = g_get_monotonic_time();
+
+        if (!reg->isim_wait_since)
+            reg->isim_wait_since = now;
+        if (now - reg->isim_wait_since < (gint64)ISIM_WAIT_MS * 1000) {
+            /* not a failure: no backoff, no next P-CSCF, and still
+             * registering for the bearer choice (a VoWiFi tunnel is not
+             * wanted for it); oFono signalling an identity looks at once */
+            g_message("SIM: ISIM identities not all read yet; looking again in %d ms",
+                      ISIM_RETRY_MS);
+            g_clear_pointer(&reg->sim, ims_sim_free);
+            set_state(reg, IMS_REG_REGISTERING);
+            clear_timer(&reg->timer);
+            reg->isim_waiting = TRUE;
+            reg->timer = g_timeout_add(ISIM_RETRY_MS, retry_cb, reg);
+            return;
+        }
+        g_warning("SIM: ISIM identities still not all read after %d s; registering with "
+                  "the IMSI-derived identities and AKA on the USIM", ISIM_WAIT_MS / 1000);
+        ims_sim_drop_isim(reg->sim);
+    } else {
+        reg->isim_wait_since = 0;
     }
     reg->domain = ims_home_domain(reg->sim);
     reg->conf_factory = ims_conf_factory(reg->sim);
