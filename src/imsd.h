@@ -147,6 +147,42 @@ gboolean ims_wait_for_lte(gboolean prefer_lte, gboolean lte_ready, gboolean lte_
 gboolean ims_wait_for_epdg(gboolean prefer_lte, gboolean epdg_pending, gboolean epdg_up,
                            gboolean in_call);
 
+/* The Wi-Fi calling preference (oFono's IMS WfcPreference) */
+typedef enum {
+    IMS_WFC_WIFI,                     /* Wi-Fi first */
+    IMS_WFC_CELLULAR,                 /* cellular first */
+    IMS_WFC_WIFI_ONLY,
+} ImsWfc;
+gboolean ims_wfc_parse(const char *str, ImsWfc *wfc);
+const char *ims_wfc_name(ImsWfc wfc);
+/* a modem with its own IMS over LTE (--modem-ims): whether that is to be
+ * on, with the ePDG tunnel up and usable or not */
+gboolean ims_modem_ims_wanted(ImsWfc wfc, gboolean epdg_up);
+/* whether to switch it now: not while a call is up on the side that
+ * would lose it */
+gboolean ims_modem_ims_switch_now(gboolean on, gboolean modem_calls, gboolean imsd_calls);
+/* cellular first: the ePDG tunnel held down while the modem is registered */
+gboolean ims_modem_ims_hold(ImsWfc wfc, gboolean modem_registered);
+/* and imsd off the ePDG at once, not when the tunnel is gone */
+gboolean ims_modem_ims_leave_epdg(ImsWfc wfc, gboolean modem_registered, gboolean imsd_calls);
+
+/* The modem's own IMS through oFono (modemims.c). changed runs when its
+ * registration, the preference or the modem's calls change. */
+typedef struct _ImsModemIms ImsModemIms;
+typedef void (*ImsModemImsFunc)(ImsModemIms *m, gpointer data);
+ImsModemIms *ims_modem_ims_new(GDBusConnection *bus, const char *modem, ImsWfc fallback,
+                               ImsModemImsFunc changed, gpointer data);
+void ims_modem_ims_free(ImsModemIms *m);
+/* oFono's WfcPreference, the fallback while it has none */
+ImsWfc ims_modem_ims_preference(const ImsModemIms *m);
+gboolean ims_modem_ims_registered(const ImsModemIms *m);
+gboolean ims_modem_ims_calls(const ImsModemIms *m);
+/* switch it on or off, now or once no call is in the way (imsd_calls:
+ * imsd's are up); asked again until oFono has done it */
+void ims_modem_ims_set_wanted(ImsModemIms *m, gboolean on, gboolean imsd_calls);
+/* stopping: switch it back on, if imsd switched it off, and wait for that */
+void ims_modem_ims_restore(ImsModemIms *m);
+
 /* the LTE IMS PDN through oFono: changed runs with the environment once
  * it is up (its interface set up) and with NULL when it goes; cell_changed
  * with the LTE cell or NULL off LTE */
@@ -369,6 +405,8 @@ const char *ims_bearer_name(ImsBearer bearer);
 ImsBearer ims_reg_bearer(ImsReg *reg);
 /* any answer over the current bearer since it was given */
 gboolean ims_reg_heard(ImsReg *reg);
+/* a request over the registration's flow went unanswered: register anew */
+void ims_reg_flow_failed(ImsReg *reg, const char *why);
 /* the cell we are on, NULL when not known; and P-Access-Network-Info */
 void ims_reg_set_cell(ImsReg *reg, const ImsCell *cell);
 char *ims_reg_pani(ImsReg *reg);
@@ -429,6 +467,10 @@ gssize ims_amr_oa_to_be(gboolean wb, const guint8 *in, gsize len,
                         guint8 *out, gsize size);
 GBytes *ims_amr_rtp_convert(gboolean wb, gboolean to_octet_aligned,
                             const guint8 *pkt, gsize len);
+/* an RTP packet of telephone-event payload type pt (RFC 4733 2.3): its
+ * key, whether it ends the event, and the event's RTP timestamp */
+gboolean ims_rtp_dtmf_event(const guint8 *pkt, gsize len, int pt, char *key,
+                            gboolean *end, guint32 *ts);
 
 /* RTP media through GStreamer */
 typedef struct _ImsMedia ImsMedia;

@@ -98,6 +98,7 @@ typedef struct {
     guint lte_retry;                  /* the wait again then */
     guint choose_idle;                /* choose_bearer() outside reg's callback */
     ImsPdn *pdn;
+    ImsModemIms *mims;                /* the modem's own IMS (--modem-ims) */
     guint reg_obj;
     gboolean stopping;
 } Imsd;
@@ -505,8 +506,24 @@ static void update_pdn(Imsd *d)
     hold = ims_epdg_hold(on_lte, st,
                          d->lte_wait || ims_pdn_active(d->pdn) || d->epdg_given_up,
                          d->lte_given_up != 0);
+    if (d->mims) {
+        ImsWfc wfc = ims_modem_ims_preference(d->mims);
+
+        /* the modem's own IMS off while imsd is to use the tunnel */
+        ims_modem_ims_set_wanted(d->mims,
+                                 ims_modem_ims_wanted(wfc, d->env && !d->epdg_given_up),
+                                 d->in_call);
+        hold = hold || ims_modem_ims_hold(wfc, ims_modem_ims_registered(d->mims));
+    }
     if (hold != d->held)
         set_hold(d, hold);
+}
+
+/* its registration, the preference or its calls changed */
+static void modem_ims_changed(ImsModemIms *mims, gpointer data)
+{
+    (void)mims;
+    choose_bearer(data);
 }
 
 static gboolean epdg_retry_cb(gpointer data)
@@ -581,9 +598,13 @@ static void switch_bearer(Imsd *d)
     gboolean wait_lte = wait_for_lte(d);
     gboolean wait_epdg = ims_wait_for_epdg(d->prefer_lte, d->pending && !d->epdg_given_up,
                                            d->env != NULL, d->in_call);
+    /* the modem's own IMS registered, cellular first */
+    gboolean modem_has_ims = d->mims &&
+        ims_modem_ims_leave_epdg(ims_modem_ims_preference(d->mims),
+                                 ims_modem_ims_registered(d->mims), d->in_call);
     const ImsEnv *want = wait_lte || wait_epdg
                              ? NULL
-                             : ims_bearer_choose(d->epdg_given_up ? NULL : d->env,
+                             : ims_bearer_choose(d->epdg_given_up || modem_has_ims ? NULL : d->env,
                                                  d->lte_given_up ? NULL : d->lte,
                                                  d->prefer_lte);
     gboolean old_up;
@@ -599,6 +620,7 @@ static void switch_bearer(Imsd *d)
     if (!want) {
         g_message(wait_lte ? "off the ePDG until the LTE IMS PDN is up"
                   : wait_epdg ? "off LTE until the ePDG tunnel is up"
+                  : modem_has_ims ? "off the ePDG: the modem's own IMS is registered"
                               : "no bearer for IMS");
         /* off the ePDG for LTE: its binding de-registered first */
         ims_reg_switch(d->reg, NULL, old_up);
@@ -729,7 +751,7 @@ int main(int argc, char **argv)
     gboolean voice = FALSE, no_voice = FALSE, no_sms = FALSE;
     g_autofree char *factory = NULL, *sms_psi = NULL, *apn = NULL;
     g_auto(GStrv) pcscf = NULL;
-    gboolean sms = FALSE, lte = FALSE;
+    gboolean sms = FALSE, lte = FALSE, modem_ims = FALSE;
     GError *error = NULL;
     GDBusNodeInfo *info;
     GOptionContext *ctx;
@@ -760,6 +782,10 @@ int main(int argc, char **argv)
           "ADDRESS" },
         { "prefer-lte", 0, 0, G_OPTION_ARG_NONE, &d.prefer_lte,
           "with both, register over LTE rather than Wi-Fi", NULL },
+        { "modem-ims", 0, 0, G_OPTION_ARG_NONE, &modem_ims,
+          "the modem registers to IMS over LTE itself: switch that off and on "
+          "through oFono as its Wi-Fi calling preference says (without one: "
+          "Wi-Fi first, or cellular with --prefer-lte)", NULL },
         { NULL, 0, 0, 0, NULL, NULL, NULL }
     };
     guint owner;
@@ -839,6 +865,10 @@ int main(int argc, char **argv)
                             cell_changed, &d);
         ims_pdn_set_ready_func(d.pdn, lte_ready_changed, &d);
     }
+    if (modem_ims)
+        d.mims = ims_modem_ims_new(d.bus, modem,
+                                   d.prefer_lte ? IMS_WFC_CELLULAR : IMS_WFC_WIFI,
+                                   modem_ims_changed, &d);
     check_env(&d);
     update_pdn(&d);
 
@@ -856,6 +886,9 @@ int main(int argc, char **argv)
     /* after the de-REGISTER: the context we used goes down too */
     ims_pdn_release(d.pdn);
     ims_pdn_free(d.pdn);
+    /* and the modem's own IMS comes back */
+    ims_modem_ims_restore(d.mims);
+    ims_modem_ims_free(d.mims);
     if (d.lte_wait)
         g_source_remove(d.lte_wait);
     if (d.lte_retry)

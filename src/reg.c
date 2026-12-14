@@ -1022,6 +1022,21 @@ gboolean ims_reg_heard(ImsReg *reg)
     return reg->heard;
 }
 
+/* The P-CSCF left a request over our registration unanswered: the flow to
+ * it (the TCP connection, the IPsec SAs) is gone though the registration
+ * looks good. Register anew, as a restart of imsd would: new SAs, ports and
+ * connection. Not a failure of the registration, so no backoff and the same
+ * P-CSCF. From an idle callback: the caller may be in the middle of a call's
+ * teardown, and a new registration drops every call. */
+void ims_reg_flow_failed(ImsReg *reg, const char *why)
+{
+    if (reg->state != IMS_REG_REGISTERED || reg->step != STEP_NONE || !reg->env)
+        return;
+    g_warning("%s: registering anew", why);
+    clear_timer(&reg->timer);           /* the refresh */
+    reg->timer = g_idle_add(retry_cb, reg);
+}
+
 ImsBearer ims_reg_bearer(ImsReg *reg)
 {
     return reg->env ? reg->env->bearer : IMS_BEARER_EPDG;

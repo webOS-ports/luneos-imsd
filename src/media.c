@@ -29,6 +29,9 @@ struct _ImsMedia {
     guint bus_watch;
     int dtmf_pt;
     gboolean dtmf_on;
+    /* the far end's last event logged, by its RTP timestamp (rx thread) */
+    gboolean rx_dtmf_seen;
+    guint32 rx_dtmf_ts;
     /* RTP packets each way, written by the streaming threads */
     gint rx_packets, tx_packets;
     guint stats_timer;
@@ -83,6 +86,32 @@ static GstPadProbeReturn tx_convert_cb(GstPad *pad, GstPadProbeInfo *info, gpoin
 {
     (void)pad;
     return convert(data, info, FALSE);
+}
+
+/* The far end's keys: logged once each, at the first packet that ends the
+ * event (it comes three times, RFC 4733 2.5.1.4). Not played: they arrive
+ * as events, not sound, and the jitter buffer and the demuxer pass only
+ * the voice on. */
+static GstPadProbeReturn rx_dtmf_cb(GstPad *pad, GstPadProbeInfo *info, gpointer data)
+{
+    ImsMedia *m = data;
+    GstBuffer *buf = GST_PAD_PROBE_INFO_BUFFER(info);
+    GstMapInfo map;
+    gboolean end, event;
+    guint32 ts;
+    char key;
+
+    (void)pad;
+    if (m->dtmf_pt < 0 || !gst_buffer_map(buf, &map, GST_MAP_READ))
+        return GST_PAD_PROBE_OK;
+    event = ims_rtp_dtmf_event(map.data, map.size, m->dtmf_pt, &key, &end, &ts);
+    gst_buffer_unmap(buf, &map);
+    if (event && end && (!m->rx_dtmf_seen || ts != m->rx_dtmf_ts)) {
+        m->rx_dtmf_seen = TRUE;
+        m->rx_dtmf_ts = ts;
+        g_message("media: DTMF %c from the far end", key);
+    }
+    return GST_PAD_PROBE_OK;
 }
 
 static void add_probe(GstElement *el, const char *pad_name, GstPadProbeCallback cb,
@@ -391,6 +420,10 @@ gboolean ims_media_start(ImsMedia *m, const ImsSdpMedia *remote, GError **error)
     count_packets(tx, "sink", &m->tx_packets);
     m->amr_pt = remote->pt;
     m->amr_wb = wb;
+    m->dtmf_pt = remote->dtmf_pt;
+    m->rx_dtmf_seen = FALSE;
+    if (remote->dtmf_pt >= 0)
+        add_probe(rx, "src", rx_dtmf_cb, m);
     g_atomic_int_set(&m->bad_packets, 0);
     if (!remote->octet_align) {
         add_probe(rx, "src", rx_convert_cb, m);
@@ -418,7 +451,6 @@ gboolean ims_media_start(ImsMedia *m, const ImsSdpMedia *remote, GError **error)
         if (far)
             gst_object_unref(far);
     }
-    m->dtmf_pt = remote->dtmf_pt;
     {
         GstBus *bus = gst_element_get_bus(m->pipe);
 

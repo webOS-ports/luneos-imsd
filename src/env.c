@@ -383,6 +383,68 @@ gboolean ims_epdg_hold(gboolean over_lte, ImsRegState state, gboolean lte_going,
     return lte_going || (over_lte && state == IMS_REG_REGISTERED);
 }
 
+static const char *const wfc_names[] = { "wifi", "cellular", "wifi-only" };
+
+/* oFono's WfcPreference: "unknown", or anything else, is none */
+gboolean ims_wfc_parse(const char *str, ImsWfc *wfc)
+{
+    guint i;
+
+    for (i = 0; str && i < G_N_ELEMENTS(wfc_names); i++) {
+        if (!strcmp(str, wfc_names[i])) {
+            *wfc = (ImsWfc)i;
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+const char *ims_wfc_name(ImsWfc wfc)
+{
+    return (guint)wfc < G_N_ELEMENTS(wfc_names) ? wfc_names[wfc] : "unknown";
+}
+
+/* The modem's own IMS and imsd's over the ePDG cannot both be registered:
+ * the network gives the subscriber one IMS PDN, moves it to whichever
+ * asked last, and the other's registration goes dead without a word. Wi-Fi
+ * first, the modem's is off while the tunnel is up; cellular first, it is
+ * on and the tunnel held down while it is registered (ims_modem_ims_hold);
+ * Wi-Fi only, it is off. */
+gboolean ims_modem_ims_wanted(ImsWfc wfc, gboolean epdg_up)
+{
+    switch (wfc) {
+    case IMS_WFC_CELLULAR:
+        return TRUE;
+    case IMS_WFC_WIFI_ONLY:
+        return FALSE;
+    case IMS_WFC_WIFI:
+    default:
+        return !epdg_up;
+    }
+}
+
+/* switching it off drops the modem's calls; on takes the PDN from imsd's */
+gboolean ims_modem_ims_switch_now(gboolean on, gboolean modem_calls, gboolean imsd_calls)
+{
+    return on ? !imsd_calls : !modem_calls;
+}
+
+gboolean ims_modem_ims_hold(ImsWfc wfc, gboolean modem_registered)
+{
+    return wfc == IMS_WFC_CELLULAR && modem_registered;
+}
+
+/* The tunnel held down for the modem's IMS goes some seconds later, and
+ * imsd hears of it later still: in between its registration over the
+ * ePDG still looked good, and a call dialled then went to imsd and failed
+ * (Error binding to address). So it leaves the ePDG at once, while the
+ * tunnel is still up to take the de-REGISTER; not during one of its
+ * calls, which keeps the tunnel until it is over. */
+gboolean ims_modem_ims_leave_epdg(ImsWfc wfc, gboolean modem_registered, gboolean imsd_calls)
+{
+    return ims_modem_ims_hold(wfc, modem_registered) && !imsd_calls;
+}
+
 /* luneos-vowifi stays down while the file names a running luneos-imsd */
 /* our pid, then the lines given, mode 0700 for the directory */
 static gboolean pid_file_write(const char *path, const char *extra, GError **error)

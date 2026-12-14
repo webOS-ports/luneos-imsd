@@ -376,6 +376,52 @@ static void test_sdp_reoffer_direction(void)
     ims_sdp_media_clear(&m);
 }
 
+/* RFC 4733 telephone-event packets: key, end bit, timestamp */
+static void test_dtmf_event(void)
+{
+    /* V=2, pt 101, seq 7, ts 0x01020304, ssrc; event 5, E bit, volume 10 */
+    guint8 p[] = { 0x80, 101, 0, 7, 1, 2, 3, 4, 9, 9, 9, 9, 5, 0x8a, 0x03, 0x20 };
+    /* with a CSRC and a one-word header extension: event 11 (#), no E */
+    guint8 q[] = { 0x91, 101, 0, 8, 0, 0, 0, 9, 9, 9, 9, 9, 7, 7, 7, 7,
+                   0xbe, 0xde, 0, 1, 1, 1, 1, 1, 11, 0x0a, 0, 0xa0 };
+    char key = 0;
+    gboolean end = FALSE;
+    guint32 ts = 0;
+
+    g_assert_true(ims_rtp_dtmf_event(p, sizeof(p), 101, &key, &end, &ts));
+    g_assert_cmpint(key, ==, '5');
+    g_assert_true(end);
+    g_assert_cmpuint(ts, ==, 0x01020304);
+    g_assert_true(ims_rtp_dtmf_event(q, sizeof(q), 101, &key, &end, &ts));
+    g_assert_cmpint(key, ==, '#');
+    g_assert_false(end);
+    g_assert_cmpuint(ts, ==, 9);
+    p[12] = 10;
+    g_assert_true(ims_rtp_dtmf_event(p, sizeof(p), 101, &key, &end, &ts));
+    g_assert_cmpint(key, ==, '*');
+    p[12] = 15;
+    g_assert_true(ims_rtp_dtmf_event(p, sizeof(p), 101, &key, &end, &ts));
+    g_assert_cmpint(key, ==, 'D');
+
+    /* not an event: other payload type, none, short, bad version or event */
+    g_assert_false(ims_rtp_dtmf_event(p, sizeof(p), 100, &key, &end, &ts));
+    g_assert_false(ims_rtp_dtmf_event(p, sizeof(p), -1, &key, &end, &ts));
+    g_assert_false(ims_rtp_dtmf_event(p, sizeof(p) - 1, 101, &key, &end, &ts));
+    {
+        /* cut inside the extension header, on the heap: nothing read past it */
+        guint8 *cut = g_memdup2(q, 18);
+
+        g_assert_false(ims_rtp_dtmf_event(cut, 18, 101, &key, &end, &ts));
+        g_free(cut);
+    }
+    g_assert_false(ims_rtp_dtmf_event(q, sizeof(q) - 1, 101, &key, &end, &ts));
+    p[12] = 16;
+    g_assert_false(ims_rtp_dtmf_event(p, sizeof(p), 101, &key, &end, &ts));
+    p[12] = 5;
+    p[0] = 0x40;
+    g_assert_false(ims_rtp_dtmf_event(p, sizeof(p), 101, &key, &end, &ts));
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -384,6 +430,7 @@ int main(int argc, char **argv)
     g_test_add_func("/amr/nb-three-frames", test_nb_three_frames);
     g_test_add_func("/amr/round-trip-all-types", test_round_trip_all_types);
     g_test_add_func("/amr/rejects", test_rejects);
+    g_test_add_func("/amr/dtmf-event", test_dtmf_event);
     g_test_add_func("/amr/rtp", test_rtp);
     g_test_add_func("/sdp/be-only", test_sdp_be_only);
     g_test_add_func("/sdp/prefers-octet-aligned", test_sdp_prefers_octet_aligned);

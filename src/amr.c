@@ -206,3 +206,29 @@ GBytes *ims_amr_rtp_convert(gboolean wb, gboolean to_octet_aligned,
     }
     return g_bytes_new_take(out, start + (gsize)n);
 }
+
+/* RFC 4733 2.3: the event (0-9, *, #, A-D) in the first payload octet, the
+ * E bit at the top of the second; every packet of one event has the
+ * event's start as its RTP timestamp. The payload begins after the CSRCs
+ * and a header extension (RFC 3550 5.1, 5.3.1). */
+gboolean ims_rtp_dtmf_event(const guint8 *pkt, gsize len, int pt, char *key,
+                            gboolean *end, guint32 *ts)
+{
+    static const char keys[] = "0123456789*#ABCD";
+    gsize off;
+
+    if (pt < 0 || len < 12 || (pkt[0] >> 6) != 2 || (pkt[1] & 0x7f) != pt)
+        return FALSE;
+    off = 12 + (gsize)(pkt[0] & 0x0f) * 4;
+    if (pkt[0] & 0x10) {
+        if (len < off + 4)
+            return FALSE;
+        off += 4 + (gsize)((pkt[off + 2] << 8) | pkt[off + 3]) * 4;
+    }
+    if (len < off + 4 || pkt[off] > 15)
+        return FALSE;
+    *key = keys[pkt[off]];
+    *end = (pkt[off + 1] & 0x80) != 0;
+    *ts = (guint32)pkt[4] << 24 | (guint32)pkt[5] << 16 | (guint32)pkt[6] << 8 | pkt[7];
+    return TRUE;
+}
